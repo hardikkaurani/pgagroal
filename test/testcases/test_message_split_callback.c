@@ -29,10 +29,16 @@
 
 #include <pgagroal.h>
 #include <message.h>
+#include <pipeline.h>
+#include <shmem.h>
 #include <utils.h>
+#include <worker.h>
 #include <mctf.h>
 
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int
 append_message(char* buffer, int offset, char kind, const char* payload, int payload_len)
@@ -347,5 +353,205 @@ MCTF_TEST(test_message_rfq_null_guards)
                "a NULL in_tx must be handled without setting saw_rfq");
 
 cleanup:
+   MCTF_FINISH();
+}
+
+static int
+write_all_bytes(int fd, const void* buf, size_t len)
+{
+   size_t written = 0;
+
+   while (written < len)
+   {
+      ssize_t n = write(fd, (const char*)buf + written, len - written);
+      if (n <= 0)
+      {
+         return 1;
+      }
+      written += (size_t)n;
+   }
+
+   return 0;
+}
+
+static int
+read_exact_bytes(int fd, void* buf, size_t len)
+{
+   size_t total = 0;
+
+   while (total < len)
+   {
+      ssize_t n = read(fd, (char*)buf + total, len - total);
+      if (n <= 0)
+      {
+         return 1;
+      }
+      total += (size_t)n;
+   }
+
+   return 0;
+}
+
+static int
+run_transaction_parse_case(const char* stmt_name, bool* saw_deallocate)
+{
+   int client_sv[2] = {-1, -1};
+   int server_sv[2] = {-1, -1};
+   pid_t child = -1;
+   int status = 0;
+   char parse_buf[256];
+   char z_buf[16];
+   char sink[256];
+   char tail[256];
+   int parse_len;
+   int z_len;
+   ssize_t tail_len = 0;
+   int rc = 1;
+
+   *saw_deallocate = false;
+
+   if (socketpair(AF_UNIX, SOCK_STREAM, 0, client_sv) != 0)
+   {
+      goto cleanup;
+   }
+   if (socketpair(AF_UNIX, SOCK_STREAM, 0, server_sv) != 0)
+   {
+      goto cleanup;
+   }
+
+   parse_len = build_parse_message(parse_buf, stmt_name, "SELECT 1");
+   z_len = build_z_message(z_buf, 'I');
+
+   child = fork();
+   if (child < 0)
+   {
+      goto cleanup;
+   }
+
+   if (child == 0)
+   {
+      struct pipeline p = pgagroal_transaction_pipeline();
+      struct worker_io wi;
+
+      close(client_sv[1]);
+      close(server_sv[1]);
+
+      memset(&wi, 0, sizeof(wi));
+      wi.io.rcv_fd = client_sv[0];
+      wi.io.snd_fd = server_sv[0];
+      wi.client_fd = client_sv[0];
+      wi.server_fd = server_sv[0];
+      wi.slot = 0;
+      p.client(&wi.io);
+
+      wi.io.rcv_fd = server_sv[0];
+      wi.io.snd_fd = client_sv[0];
+      p.server(&wi.io);
+
+      close(client_sv[0]);
+      close(server_sv[0]);
+      _exit(0);
+   }
+
+   close(client_sv[0]);
+   client_sv[0] = -1;
+   close(server_sv[0]);
+   server_sv[0] = -1;
+
+   if (write_all_bytes(client_sv[1], parse_buf, (size_t)parse_len) != 0)
+   {
+      goto cleanup;
+   }
+   if (read_exact_bytes(server_sv[1], sink, (size_t)parse_len) != 0)
+   {
+      goto cleanup;
+   }
+   if (write_all_bytes(server_sv[1], z_buf, (size_t)z_len) != 0)
+   {
+      goto cleanup;
+   }
+   if (read_exact_bytes(client_sv[1], sink, (size_t)z_len) != 0)
+   {
+      goto cleanup;
+   }
+
+   if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+   {
+      child = -1;
+      goto cleanup;
+   }
+   child = -1;
+
+   tail_len = recv(server_sv[1], tail, sizeof(tail), 0);
+   if (tail_len < 0)
+   {
+      goto cleanup;
+   }
+
+   *saw_deallocate = (tail_len >= 20 && tail[0] == 'Q' && strcmp(tail + 5, "DEALLOCATE ALL") == 0);
+   rc = 0;
+
+cleanup:
+   if (child > 0)
+   {
+      waitpid(child, NULL, 0);
+   }
+   for (int i = 0; i < 2; i++)
+   {
+      if (client_sv[i] >= 0)
+      {
+         close(client_sv[i]);
+      }
+      if (server_sv[i] >= 0)
+      {
+         close(server_sv[i]);
+      }
+   }
+   return rc;
+}
+
+MCTF_TEST(test_message_track_prepared_statements)
+{
+   struct main_configuration* config = (struct main_configuration*)shmem;
+   bool saved_track = false;
+   bool saved_reset_always = false;
+   bool saved_new = false;
+   signed char saved_has_security = 0;
+   signed char saved_state = 0;
+   bool saw_deallocate = false;
+
+   MCTF_ASSERT_PTR_NONNULL(config, cleanup, "shmem configuration must not be NULL");
+
+   saved_track = config->track_prepared_statements;
+   saved_reset_always = config->server_reset_query_always;
+   saved_new = config->connections[0].new;
+   saved_has_security = config->connections[0].has_security;
+   saved_state = atomic_load(&config->states[0]);
+
+   config->track_prepared_statements = true;
+   config->server_reset_query_always = false;
+   config->connections[0].new = false;
+   config->connections[0].has_security = SECURITY_INVALID;
+   atomic_store(&config->states[0], STATE_IN_USE);
+
+   MCTF_ASSERT_INT_EQ(run_transaction_parse_case("S_1", &saw_deallocate), 0, cleanup,
+                      "named Parse pipeline execution failed");
+   MCTF_ASSERT(saw_deallocate, cleanup,
+               "named Parse must trigger DEALLOCATE ALL on ReadyForQuery");
+
+   MCTF_ASSERT_INT_EQ(run_transaction_parse_case("", &saw_deallocate), 0, cleanup,
+                      "unnamed Parse pipeline execution failed");
+   MCTF_ASSERT(!saw_deallocate, cleanup,
+               "unnamed Parse must not trigger DEALLOCATE ALL on ReadyForQuery");
+
+cleanup:
+   if (config != NULL)
+   {
+      config->track_prepared_statements = saved_track;
+      config->server_reset_query_always = saved_reset_always;
+      config->connections[0].new = saved_new;
+      config->connections[0].has_security = saved_has_security;
+      atomic_store(&config->states[0], saved_state);
+   }
    MCTF_FINISH();
 }
